@@ -51,7 +51,7 @@ export interface PipelineResult {
   metadata: ProcessingMetadata;
 }
 
-const yieldToEventLoop = () => new Promise<void>((r) => setImmediate(r));
+const yieldToEventLoop = () => new Promise<void>((r) => setTimeout(r, 0));
 
 /** Splits [0, n) into overlapping segments; the final segment absorbs the remainder. */
 export function computeSegments(n: number, segLen: number, overlap: number): { start: number; end: number }[] {

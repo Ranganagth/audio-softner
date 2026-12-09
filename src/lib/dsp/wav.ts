@@ -61,39 +61,46 @@ export function decodeWav(buf: Uint8Array): AudioData {
 }
 
 /** Encodes WAV: 16/24-bit PCM (16-bit gets TPDF dither) or 32-bit IEEE float. */
-export function encodeWav(audio: AudioData, bitDepth: BitDepth = 32): Buffer {
+export function encodeWav(audio: AudioData, bitDepth: BitDepth = 32): Uint8Array<ArrayBuffer> {
   const { sampleRate, channels } = audio;
   const nc = channels.length;
   const frames = nc ? channels[0].length : 0;
   const bytes = bitDepth / 8;
   const isFloat = bitDepth === 32;
   const dataSize = frames * nc * bytes;
-  const buf = Buffer.alloc(44 + dataSize);
-  buf.write("RIFF", 0, "ascii");
-  buf.writeUInt32LE(36 + dataSize, 4);
-  buf.write("WAVE", 8, "ascii");
-  buf.write("fmt ", 12, "ascii");
-  buf.writeUInt32LE(16, 16);
-  buf.writeUInt16LE(isFloat ? 3 : 1, 20);
-  buf.writeUInt16LE(nc, 22);
-  buf.writeUInt32LE(sampleRate, 24);
-  buf.writeUInt32LE(sampleRate * nc * bytes, 28);
-  buf.writeUInt16LE(nc * bytes, 32);
-  buf.writeUInt16LE(bitDepth, 34);
-  buf.write("data", 36, "ascii");
-  buf.writeUInt32LE(dataSize, 40);
+  const buf = new Uint8Array(44 + dataSize);
+  const view = new DataView(buf.buffer);
+  const writeTag = (tag: string, offset: number) => {
+    for (let i = 0; i < tag.length; i++) buf[offset + i] = tag.charCodeAt(i);
+  };
+  writeTag("RIFF", 0);
+  view.setUint32(4, 36 + dataSize, true);
+  writeTag("WAVE", 8);
+  writeTag("fmt ", 12);
+  view.setUint32(16, 16, true);
+  view.setUint16(20, isFloat ? 3 : 1, true);
+  view.setUint16(22, nc, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * nc * bytes, true);
+  view.setUint16(32, nc * bytes, true);
+  view.setUint16(34, bitDepth, true);
+  writeTag("data", 36);
+  view.setUint32(40, dataSize, true);
   let p = 44;
   for (let i = 0; i < frames; i++) {
     for (let c = 0; c < nc; c++) {
       const s = channels[c][i];
-      if (isFloat) buf.writeFloatLE(Number.isFinite(s) ? s : 0, p);
+      if (isFloat) view.setFloat32(p, Number.isFinite(s) ? s : 0, true);
       else if (bitDepth === 16) {
         const dither = (Math.random() - Math.random()) / 32768;
         const v = Math.max(-1, Math.min(1, s + dither));
-        buf.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(v * 32767))), p);
+        view.setInt16(p, Math.max(-32768, Math.min(32767, Math.round(v * 32767))), true);
       } else {
         const v = Math.max(-1, Math.min(1, s));
-        buf.writeIntLE(Math.max(-8388608, Math.min(8388607, Math.round(v * 8388607))), p, 3);
+        const sample = Math.max(-8388608, Math.min(8388607, Math.round(v * 8388607)));
+        buf[p] = sample & 255;
+        buf[p + 1] = (sample >> 8) & 255;
+        buf[p + 2] = (sample >> 16) & 255;
       }
       p += bytes;
     }

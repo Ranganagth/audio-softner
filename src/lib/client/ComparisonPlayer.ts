@@ -1,3 +1,5 @@
+import type { AudioData } from "../dsp/audio";
+
 export type TrackKey = "original" | "cleaned" | "difference";
 
 const FADE_SEC = 0.012;
@@ -23,19 +25,22 @@ export class ComparisonPlayer {
     return this.ctx;
   }
 
-  async loadBuffers(urls: Record<TrackKey, string>): Promise<Record<TrackKey, AudioBuffer>> {
+  loadLocalBuffers(audio: Record<TrackKey, AudioData>): Record<TrackKey, AudioBuffer> {
     this.stop();
     const ctx = this.context();
-    const entries = await Promise.all(
-      (Object.entries(urls) as [TrackKey, string][]).map(async ([key, url]) => {
-        const res = await fetch(url);
-        if (!res.ok) throw new Error(`Failed to load ${key} audio (${res.status})`);
-        return [key, await ctx.decodeAudioData(await res.arrayBuffer())] as const;
-      }),
-    );
-    this.buffers = Object.fromEntries(entries);
+    const makeBuffer = (data: AudioData) => {
+      const buffer = ctx.createBuffer(data.channels.length, data.channels[0].length, data.sampleRate);
+      data.channels.forEach((channel, index) => buffer.getChannelData(index).set(channel));
+      return buffer;
+    };
+    const buffers = {
+      original: makeBuffer(audio.original),
+      cleaned: makeBuffer(audio.cleaned),
+      difference: makeBuffer(audio.difference),
+    };
+    this.buffers = buffers;
     this.offset = 0;
-    return this.buffers as Record<TrackKey, AudioBuffer>;
+    return buffers;
   }
 
   get duration(): number {
@@ -117,6 +122,11 @@ export class ComparisonPlayer {
     this.offset = 0;
   }
 
+  clearBuffers() {
+    this.stop();
+    this.buffers = {};
+  }
+
   private stopSource() {
     if (this.source) {
       this.source.onended = null;
@@ -127,7 +137,7 @@ export class ComparisonPlayer {
   }
 
   dispose() {
-    this.stop();
+    this.clearBuffers();
     void this.ctx?.close();
     this.ctx = null;
   }

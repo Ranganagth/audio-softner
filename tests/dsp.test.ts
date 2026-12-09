@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { detectTonalPeaks } from "@/lib/dsp/analysis";
@@ -135,6 +135,17 @@ describe("M4A decoding", () => {
 });
 
 describe("artifact suppression pipeline", () => {
+  it("runs without Node's setImmediate in browser workers", async () => {
+    vi.stubGlobal("setImmediate", undefined);
+    try {
+      const input = music(0.1);
+      const result = await runPipeline({ sampleRate: SR, channels: [input] }, resolveSettings({ strength: 0 }));
+      expect(result.cleaned.channels[0]).toHaveLength(input.length);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("detects and suppresses a fixed-frequency whistle while preserving the music", async () => {
     const m = music(6);
     const x = m.map((v, i) => v + 0.03 * Math.sin((2 * Math.PI * 6000 * i) / SR));
