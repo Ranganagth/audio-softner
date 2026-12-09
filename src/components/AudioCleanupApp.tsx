@@ -1,9 +1,12 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, withParams, type ResultsResponse, type StatusResponse, type UploadResponse } from "@/lib/client/api";
 import { ComparisonPlayer, type TrackKey } from "@/lib/client/ComparisonPlayer";
-import { PRESETS } from "@/lib/settings";
+import { LocalAudioWorker } from "@/lib/client/LocalAudioWorker";
+import type { AudioData } from "@/lib/dsp/audio";
+import type { ProcessingMetadata } from "@/lib/dsp/pipeline";
+import type { BitDepth } from "@/lib/dsp/wav";
+import { PRESETS, resolveSettings } from "@/lib/settings";
 import ExportPanel from "./ExportPanel";
 import ResultsInfo from "./ResultsInfo";
 import SettingsPanel, { type UiSettings } from "./SettingsPanel";
@@ -17,7 +20,27 @@ const TRACKS: { key: TrackKey; label: string; color: string; hotkey: string }[] 
   { key: "difference", label: "Difference / removed", color: "#f6ad55", hotkey: "3" },
 ];
 
-type Phase = "idle" | "uploading" | "ready" | "processing" | "loading" | "done";
+type Phase = "idle" | "loading" | "ready" | "processing" | "exporting" | "done";
+
+interface Source {
+  filename: string;
+  format: string;
+  sampleRate: number;
+  channels: number;
+  duration: number;
+}
+
+interface LocalResults {
+  isPreview: boolean;
+  previewStart: number | null;
+  metadata: ProcessingMetadata;
+}
+
+function toAudioBuffer(data: AudioData): AudioBuffer {
+  const buffer = new AudioBuffer({ numberOfChannels: data.channels.length, length: data.channels[0].length, sampleRate: data.sampleRate });
+  data.channels.forEach((channel, index) => buffer.getChannelData(index).set(channel));
+  return buffer;
+}
 
 const fmt = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 
@@ -33,19 +56,21 @@ const defaultSettings: UiSettings = {
 export default function AudioCleanupApp() {
   const [phase, setPhase] = useState<Phase>("idle");
   const [error, setError] = useState<string | null>(null);
-  const [upload, setUpload] = useState<UploadResponse | null>(null);
+  const [upload, setUpload] = useState<Source | null>(null);
   const [inputBuffer, setInputBuffer] = useState<AudioBuffer | null>(null);
   const [previewStart, setPreviewStart] = useState<number | null>(null);
   const [settings, setSettings] = useState<UiSettings>(defaultSettings);
-  const [status, setStatus] = useState<StatusResponse | null>(null);
-  const [results, setResults] = useState<ResultsResponse | null>(null);
+  const [status, setStatus] = useState<{ progress: number; stage: string } | null>(null);
+  const [results, setResults] = useState<LocalResults | null>(null);
   const [buffers, setBuffers] = useState<Record<TrackKey, AudioBuffer> | null>(null);
   const [track, setTrack] = useState<TrackKey>("cleaned");
   const [playing, setPlaying] = useState(false);
   const [time, setTime] = useState(0);
   const [diffBoost, setDiffBoost] = useState(12);
   const playerRef = useRef<ComparisonPlayer | null>(null);
-  const pollRef = useRef(0);
+  const workerRef = useRef<LocalAudioWorker | null>(null);
+  const sessionRef = useRef(0);
+  const downloadUrls = useRef(new Set<string>());
 
   const player = useCallback(() => {
     if (!playerRef.current) {
@@ -55,7 +80,13 @@ export default function AudioCleanupApp() {
     return playerRef.current;
   }, []);
 
-  useEffect(() => () => { pollRef.current++; playerRef.current?.dispose(); }, []);
+  useEffect(() => () => {
+    sessionRef.current++;
+    workerRef.current?.dispose();
+    playerRef.current?.dispose();
+    for (const url of downloadUrls.current) URL.revokeObjectURL(url);
+    downloadUrls.current.clear();
+  }, []);
 
   useEffect(() => { playerRef.current?.setDifferenceBoost(diffBoost); }, [diffBoost, buffers]);
 
@@ -94,8 +125,12 @@ export default function AudioCleanupApp() {
   }, [buffers, selectTrack, togglePlay]);
 
   const reset = () => {
-    pollRef.current++;
-    playerRef.current?.stop();
+    sessionRef.current++;
+    workerRef.current?.dispose();
+    workerRef.current = null;
+    playerRef.current?.clearBuffers();
+    for (const url of downloadUrls.current) URL.revokeObjectURL(url);
+    downloadUrls.current.clear();
     setPlaying(false); setTime(0);
     setUpload(null); setInputBuffer(null); setPreviewStart(null);
     setResults(null); setBuffers(null); setStatus(null); setError(null);
@@ -104,82 +139,99 @@ export default function AudioCleanupApp() {
 
   const handleFile = async (file: File) => {
     reset();
-    setPhase("uploading");
-    // Decode locally (in parallel with the upload) to show the input waveform immediately.
-    const localDecode = file.arrayBuffer()
-      .then((ab) => new OfflineAudioContext(1, 1, 44100).decodeAudioData(ab))
-      .then(setInputBuffer)
-      .catch(() => setInputBuffer(null));
+    const token = sessionRef.current;
+    setPhase("loading");
     try {
-      const res = await api.upload(file);
-      setUpload(res);
+      const worker = new LocalAudioWorker();
+      workerRef.current = worker;
+      const bytes = await file.arrayBuffer();
+      if (token !== sessionRef.current) return;
+      const res = await worker.run({ type: "load", bytes }, [bytes]);
+      if (token !== sessionRef.current) return;
+      if (res.type !== "loaded") throw new Error("Unexpected audio worker response.");
+      const buffer = toAudioBuffer(res.audio);
+      setInputBuffer(buffer);
+      setUpload({
+        filename: file.name,
+        format: res.format,
+        sampleRate: res.originalSampleRate,
+        channels: res.audio.channels.length,
+        duration: buffer.duration,
+      });
       setPhase("ready");
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Upload failed");
+      if (token !== sessionRef.current) return;
+      workerRef.current?.dispose();
+      workerRef.current = null;
+      setError(e instanceof Error ? e.message : "Could not read the audio file");
       setPhase("idle");
     }
-    await localDecode;
   };
 
   const process = async (preview: boolean) => {
-    if (!upload) return;
-    const token = ++pollRef.current;
+    if (!upload || !workerRef.current) return;
+    const token = sessionRef.current;
     playerRef.current?.stop();
     setPlaying(false); setTime(0);
     setError(null);
     setPhase("processing");
     setStatus(null);
     try {
-      await api.process({
-        job_id: upload.job_id,
+      const resolved = resolveSettings({
         mode: settings.mode,
         preset: settings.preset,
         targeted_fixes: settings.tab === "targeted" ? settings.fixes : undefined,
         strength: settings.strength,
         section_adaptive: settings.sectionAdaptive,
-        preview: preview ? { start_sec: previewStart ?? undefined, duration_sec: PREVIEW_SEC } : null,
       });
-      for (;;) {
-        await new Promise((r) => setTimeout(r, 600));
-        if (token !== pollRef.current) return;
-        const st = await api.status(upload.job_id);
-        setStatus(st);
-        if (st.status === "failed") throw new Error(st.error ?? "Processing failed");
-        if (st.status === "complete") break;
-      }
-      setPhase("loading");
-      const res = await api.results(upload.job_id);
-      const urls = {
-        original: withParams(res.original_url, { bitDepth: 16 }),
-        cleaned: withParams(res.cleaned_url, { bitDepth: 16 }),
-        difference: withParams(res.difference_url, { bitDepth: 16 }),
-      };
-      const loaded = await player().loadBuffers(urls);
-      if (token !== pollRef.current) return;
+      const res = await workerRef.current.run(
+        { type: "process", settings: resolved, preview, start: previewStart },
+        [],
+        (progress, stage) => { if (token === sessionRef.current) setStatus({ progress, stage }); },
+      );
+      if (token !== sessionRef.current) return;
+      if (res.type !== "processed") throw new Error("Unexpected audio worker response.");
+      const loaded = player().loadLocalBuffers(res.result);
       player().current = track;
-      setResults(res);
+      setResults({ isPreview: res.isPreview, previewStart: res.previewStart, metadata: res.result.metadata });
       setBuffers(loaded);
       setPhase("done");
     } catch (e) {
-      if (token !== pollRef.current) return;
+      if (token !== sessionRef.current) return;
       setError(e instanceof Error ? e.message : "Processing failed");
       setPhase(results ? "done" : "ready");
     }
   };
 
-  const remove = async () => {
-    if (!upload) return;
-    try { await api.remove(upload.job_id); } catch { /* already gone */ }
-    reset();
+  const download = async (kind: TrackKey, bitDepth: BitDepth, sampleRate: number) => {
+    if (!workerRef.current || !upload || !results || phase === "processing" || phase === "loading" || phase === "exporting") return;
+    const token = sessionRef.current;
+    setPhase("exporting");
+    try {
+      const res = await workerRef.current.run({ type: "export", kind, bitDepth, sampleRate });
+      if (token !== sessionRef.current) return;
+      if (res.type !== "exported") throw new Error("Unexpected audio worker response.");
+      const url = URL.createObjectURL(new Blob([res.bytes], { type: "audio/wav" }));
+      downloadUrls.current.add(url);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${upload.filename.replace(/\.[^.]+$/, "")}_${kind}${results.isPreview ? "_preview" : ""}.wav`;
+      link.click();
+      setTimeout(() => { URL.revokeObjectURL(url); downloadUrls.current.delete(url); }, 60_000);
+    } catch (e) {
+      if (token === sessionRef.current) setError(e instanceof Error ? e.message : "Export failed.");
+    } finally {
+      if (token === sessionRef.current) setPhase("done");
+    }
   };
 
-  const busy = phase === "uploading" || phase === "processing" || phase === "loading";
+  const busy = phase === "processing" || phase === "loading" || phase === "exporting";
   const duration = buffers?.original.duration ?? 0;
   const position = duration ? time / duration : 0;
-  const inputDur = inputBuffer?.duration ?? upload?.input.duration_sec ?? 0;
+  const inputDur = inputBuffer?.duration ?? upload?.duration ?? 0;
   const previewRegion: [number, number] | null =
-    results?.is_preview && results.preview_start_sec !== null && inputDur
-      ? [results.preview_start_sec / inputDur, Math.min(1, (results.preview_start_sec + (buffers?.original.duration ?? PREVIEW_SEC)) / inputDur)]
+    results?.isPreview && results.previewStart !== null && inputDur
+      ? [results.previewStart / inputDur, Math.min(1, (results.previewStart + (buffers?.original.duration ?? PREVIEW_SEC)) / inputDur)]
       : previewStart !== null && inputDur
         ? [previewStart / inputDur, Math.min(1, (previewStart + PREVIEW_SEC) / inputDur)]
         : null;
@@ -189,7 +241,7 @@ export default function AudioCleanupApp() {
       <header className="header">
         <div>
           <h1>Audio Softener</h1>
-          <p className="muted">Neural-style artifact suppression for synthetic audio — remove metallic ringing, whistles, sibilance, vocal grain, hiss and harsh highs.</p>
+          <p className="muted">Clean audio privately in your browser. Your files are not uploaded or stored on a server.</p>
         </div>
       </header>
 
@@ -199,21 +251,21 @@ export default function AudioCleanupApp() {
         <section className="sidebar">
           {!upload ? (
             <div className="panel">
-              <h2>1 · Upload</h2>
+              <h2>1 · Choose audio</h2>
               <UploadDropzone disabled={busy} onFile={handleFile} />
-              {phase === "uploading" && <p className="muted small">Uploading &amp; decoding…</p>}
+              {phase === "loading" && <p className="muted small">Decoding on your device…</p>}
             </div>
           ) : (
             <div className="panel">
               <div className="row space">
                 <h2>1 · Source</h2>
-                <button className="link" onClick={remove} disabled={busy} title="Delete job and all stored audio">Delete &amp; start over</button>
+                <button className="link" onClick={reset} disabled={busy} title="Clear audio from this browser session">Clear &amp; start over</button>
               </div>
               <div className="file-name" title={upload.filename}>{upload.filename}</div>
               <div className="muted small">
-                {upload.format.toUpperCase()} · {upload.input.sample_rate} Hz · {upload.input.channels === 1 ? "mono" : `${upload.input.channels} ch`} · {fmt(upload.input.duration_sec)}
+                {upload.format.toUpperCase()} · {upload.sampleRate} Hz · {upload.channels === 1 ? "mono" : `${upload.channels} ch`} · {fmt(upload.duration)}
               </div>
-              <div className="muted small">Auto-deleted {new Date(upload.expires_at).toLocaleDateString()}</div>
+              <div className="muted small">Held in memory until you clear it or close this page.</div>
             </div>
           )}
 
@@ -225,11 +277,11 @@ export default function AudioCleanupApp() {
               Preview {PREVIEW_SEC}s clip{previewStart !== null ? ` @ ${fmt(previewStart)}` : " (loudest section)"}
             </button>
             <button className="button primary" disabled={!upload || busy} onClick={() => process(false)}>Process full track</button>
-            {(phase === "processing" || phase === "loading") && (
+            {phase === "processing" && (
               <div className="progress-wrap">
-                <div className="progress"><div style={{ width: `${phase === "loading" ? 100 : status?.progress ?? 0}%` }} /></div>
+                <div className="progress"><div style={{ width: `${status?.progress ?? 0}%` }} /></div>
                 <div className="muted small">
-                  {phase === "loading" ? "Loading results…" : status?.status === "queued" ? `Queued${status.queue_position ? ` (#${status.queue_position})` : ""}…` : `${status?.stage ?? "starting"} · ${status?.progress ?? 0}%`}
+                  {`${status?.stage ?? "starting"} · ${status?.progress ?? 0}%`}
                 </div>
               </div>
             )}
@@ -258,7 +310,7 @@ export default function AudioCleanupApp() {
             <>
               <div className="panel">
                 <div className="row space">
-                  <h2>3 · Compare {results.is_preview && <span className="badge">preview</span>}</h2>
+                  <h2>3 · Compare {results.isPreview && <span className="badge">preview</span>}</h2>
                   <div className="row">
                     <button className="button play" onClick={togglePlay}>{playing ? "❚❚ Pause" : "▶ Play"}</button>
                     <span className="time">{fmt(time)} / {fmt(duration)}</span>
@@ -291,15 +343,15 @@ export default function AudioCleanupApp() {
                 </label>
                 <p className="muted small">Tip: press <kbd>1</kbd>/<kbd>2</kbd>/<kbd>3</kbd> to switch instantly while playing, <kbd>Space</kbd> to play/pause. The difference track should sound like noise/fizz — if you hear clear music in it, lower the strength.</p>
               </div>
-              <ResultsInfo meta={results.processing_metadata} />
-              <ExportPanel results={results} />
+              <ResultsInfo meta={results.metadata} />
+              <ExportPanel isPreview={results.isPreview} disabled={busy} onExport={download} />
             </>
           ) : (
             !upload && (
               <div className="panel empty">
                 <h2>How it works</h2>
                 <ol className="small">
-                  <li>Upload a WAV, MP3 or FLAC file (AI-generated music or speech works best).</li>
+                  <li>Choose a WAV, MP3, FLAC or M4A file. Audio stays on your device.</li>
                   <li>Pick a preset, or switch to <em>Targeted</em> for individual de-ring / de-ess / de-grain / de-hiss / high-taming controls.</li>
                   <li>Preview a 10-second clip, then process the full track.</li>
                   <li>A/B the original, cleaned and removed signals, then export at your chosen bit depth and sample rate.</li>

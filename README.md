@@ -19,34 +19,21 @@ Requires Node.js ≥ 20. No Python, GPU, ffmpeg or Redis needed.
 
 ```
 Browser (React + Web Audio API)
-  │  upload / settings / poll / A/B playback / export
-  ▼
-Next.js route handlers  /api/v1/*        (src/app/api/v1)
-  │
-  ▼
-JobManager (in-process FIFO queue, WORKER_CONCURRENCY workers)   (src/lib/server/jobs.ts)
-  │
-  ▼
-DSP pipeline (pure TypeScript)            (src/lib/dsp)
-  preprocess → mid/side → analysis → segmented STFT → masks → iSTFT → crossfade → QA
-  │
-  ▼
-Disk storage  storage/<job-id>/  (input, original, cleaned, difference WAV + job.json)
-  auto-deleted after RETENTION_DAYS
+  ├─ Local file selection and A/B playback
+  └─ Web Worker: decode → preprocess → analysis → STFT masks → iSTFT → QA → WAV export
 ```
 
-| Spec component | Implementation here |
-|---|---|
-| Frontend (React + Web Audio) | Next.js client components, `ComparisonPlayer` (sample-accurate A/B with crossfaded switching) |
-| API layer | Next.js route handlers (`/api/v1/*`) |
-| Job queue (Celery/Redis) | In-process async queue persisted to `job.json`. It survives restarts, and interrupted jobs are marked failed. |
-| Processing worker | The same Node process. Long passes are time-sliced so the API stays responsive. |
-| Storage (S3/GCS) | Local disk (`STORAGE_DIR`), retention sweep every hour |
-| Artifact model | **Approach A — rule-based detection** from the spec (no training needed). `computeMask` returns a time-frequency gain mask, so a trained U-Net could replace it later. |
+Audio is never uploaded by the app. It is held in browser memory until the user clears it,
+reloads or closes the page. Downloaded WAVs are saved to the location chosen in the browser.
+There is no account, cloud storage, persistent browser storage or audio processing API.
+The former `/api/v1` endpoints have been removed; previous server-side installations may
+still contain previously uploaded files in their old `storage` directory and need separate cleanup.
+
+The DSP uses **Approach A — rule-based detection**, not a trained neural model.
 
 ## Signal processing pipeline
 
-1. **Decode & preprocess**: WAV (8/16/24/32-bit int, 32/64-bit float), MP3 (mpg123 WASM) and FLAC (WASM) are supported. Audio is resampled to 44.1 kHz. Multichannel is downmixed to stereo, then peak-normalized to 0.95, with the original level restored afterwards.
+1. **Decode & preprocess**: WAV (8/16/24/32-bit int, 32/64-bit float), MP3 (mpg123 WASM), FLAC (WASM), and M4A (AAC or ALAC) are supported. Audio is resampled to 44.1 kHz. Multichannel is downmixed to stereo, then peak-normalized to 0.95, with the original level restored afterwards. Protected or unsupported M4A tracks cannot be decoded. Exports remain WAV.
 2. **Mid/side**: The mid and side channels are processed independently. Side-channel sibilance decisions follow the mid channel, so the stereo image stays stable.
 3. **Whole-track analysis** for each channel:
    - Noise floor: minimum statistics (10th percentile with bias compensation), then a spectral valley-following floor.
@@ -67,36 +54,17 @@ Disk storage  storage/<job-id>/  (input, original, cleaned, difference WAV + job
 
 The **Bright** and **Deep** modes change the band edges and the sibilance and harshness sensitivity. The presets are `standard`, `intensive`, `gentle`, `ring_control` and `vocals_only` (mid channel only).
 
-## API
+## Deployment
 
-All endpoints are under `/api/v1`.
-
-| Method | Path | Description |
-|---|---|---|
-| POST | `/upload` | `multipart/form-data` with a `file` field. Returns `{ job_id, upload_url, status: "uploaded", format, input: { sample_rate, channels, duration_sec } }`. Returns 413 if the file is too large and 415 if it is unsupported or corrupt. |
-| POST | `/process` | `{ job_id, mode?: "bright"\|"deep", preset?, strength?: 0-1, section_adaptive?: bool, targeted_fixes?: { fixed_tones\|sibilance\|vocal_grain\|hiss\|harshness: { enabled, strength } }, preview?: { start_sec?, duration_sec?: 1-30 } }`. Returns `{ job_id, status: "queued" }`. Returns 409 if the job is already queued or processing. |
-| GET | `/status/{job_id}` | `{ status: "uploaded"\|"queued"\|"processing"\|"complete"\|"failed", progress: 0-100, stage, error? }` |
-| GET | `/results/{job_id}` | `{ original_url, cleaned_url, difference_url, is_preview, preview_start_sec, processing_metadata: { duration_sec, model_version, settings_used, processing_time_ms, detections, segments, qa } }` |
-| GET | `/jobs/{job_id}` | Full job record |
-| DELETE | `/jobs/{job_id}` | Deletes the job and all of its audio files |
-| GET | `/files/{job_id}/{original\|cleaned\|difference\|input}` | WAV export. The query options are `bitDepth=16\|24\|32` (16-bit is TPDF-dithered and 32 is float), `sampleRate=22050…96000`, and `download=1`. |
-| GET | `/presets` | Lists the presets, fixes and modes with their default values |
-
-Only the `targeted_fixes` keys you send override the chosen preset.
-
-## Configuration (environment variables)
-
-| Variable | Default | Purpose |
-|---|---|---|
-| `STORAGE_DIR` | `./storage` | Where job audio is stored |
-| `MAX_UPLOAD_MB` | `100` | Upload size cap |
-| `MAX_DURATION_SEC` | `900` | Maximum audio duration accepted |
-| `RETENTION_DAYS` | `15` | Jobs are deleted automatically after this many days |
-| `WORKER_CONCURRENCY` | `1` | Number of jobs processed in parallel |
+Deploy the Next.js project to Netlify with `npm run build`. The application code is served
+over the network, but the selected audio and generated WAVs are processed locally and are
+not sent to Netlify. No storage service, function or backend environment variables are needed.
 
 ## Performance
 
-On a typical laptop CPU, a 3-minute stereo track takes about 25–35 s and a 10 s preview about 3–4 s. Peak memory is about 450 MB. For more throughput, run several instances behind a shared `STORAGE_DIR`, or move `runPipeline` into `worker_threads`.
+Processing speed and memory usage depend on the browser and device. Files are limited to
+100 MiB and 15 minutes; decoded audio and comparison tracks can use substantially more
+memory than the compressed input. Keep the tab open while processing.
 
 ## Testing
 
@@ -106,6 +74,7 @@ On a typical laptop CPU, a 3-minute stereo track takes about 25–35 s and a 10 
 - Mask blending.
 - Segment crossfade identity.
 - The WAV codec, plus rejection of corrupt input.
+- AAC and Apple Lossless M4A decoding.
 - Resampling.
 - Whistle detection and suppression without hurting the music, with no false over-processing flag.
 - Hiss reduction.
@@ -114,5 +83,5 @@ On a typical laptop CPU, a 3-minute stereo track takes about 25–35 s and a 10 
 
 ## Limitations / next steps
 
-- There is no trained neural model. The `computeMask` interface is where a U-Net (for example ONNX Runtime for Node) would plug in.
-- The queue runs in a single process. For horizontal scaling, swap `JobManager` for BullMQ/Redis and the disk for S3. The API contract stays the same.
+- There is no trained neural model.
+- Audio is not saved across page reloads. Export results before closing the page.

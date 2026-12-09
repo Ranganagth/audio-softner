@@ -105,7 +105,7 @@ export async function forEachFrameAsync(
     fft.transform(fr, fi);
     onFrame(t, fr, fi);
     if (Date.now() - sliceStart >= sliceMs) {
-      await new Promise<void>((r) => setImmediate(r));
+      await new Promise<void>((r) => setTimeout(r, 0));
       sliceStart = Date.now();
     }
   }
