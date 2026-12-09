@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
 import { detectTonalPeaks } from "@/lib/dsp/analysis";
 import { decodeAudio } from "@/lib/dsp/decode";
 import { FFT } from "@/lib/dsp/fft";
@@ -110,6 +112,25 @@ describe("WAV codec & resampling", () => {
     const y = resample(x, 48000, SR);
     expect(y.length).toBe(SR);
     expect(toneAmp(y.subarray(1000, SR - 1000), 1000)).toBeCloseTo(0.5, 2);
+  });
+});
+
+describe("M4A decoding", () => {
+  it.each(["aac", "alac"])("decodes a real %s M4A audio track", async (codec) => {
+    const bytes = await readFile(path.join(process.cwd(), "tests", "fixtures", `tone-${codec}.m4a`));
+    const { audio, format } = await decodeAudio(bytes);
+    expect(format).toBe("m4a");
+    expect(audio.sampleRate).toBe(48000);
+    expect(audio.channels).toHaveLength(2);
+    expect(audio.channels[0].length).toBeGreaterThanOrEqual(11000);
+    expect(audio.channels[0].length).toBeLessThan(14000);
+    expect(toneAmp(audio.channels[0], 1000, 48000)).toBeGreaterThan(0.08);
+    expect(toneAmp(audio.channels[1], 2000, 48000)).toBeGreaterThan(0.08);
+  });
+
+  it("rejects a corrupt M4A container", async () => {
+    const bytes = Buffer.from([0, 0, 0, 16, 0x66, 0x74, 0x79, 0x70, 0x4d, 0x34, 0x41, 0x20]);
+    await expect(decodeAudio(bytes)).rejects.toThrow();
   });
 });
 

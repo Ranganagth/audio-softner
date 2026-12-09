@@ -46,6 +46,7 @@ export default function AudioCleanupApp() {
   const [diffBoost, setDiffBoost] = useState(12);
   const playerRef = useRef<ComparisonPlayer | null>(null);
   const pollRef = useRef(0);
+  const uploadRef = useRef(0);
 
   const player = useCallback(() => {
     if (!playerRef.current) {
@@ -55,7 +56,7 @@ export default function AudioCleanupApp() {
     return playerRef.current;
   }, []);
 
-  useEffect(() => () => { pollRef.current++; playerRef.current?.dispose(); }, []);
+  useEffect(() => () => { pollRef.current++; uploadRef.current++; playerRef.current?.dispose(); }, []);
 
   useEffect(() => { playerRef.current?.setDifferenceBoost(diffBoost); }, [diffBoost, buffers]);
 
@@ -95,6 +96,7 @@ export default function AudioCleanupApp() {
 
   const reset = () => {
     pollRef.current++;
+    uploadRef.current++;
     playerRef.current?.stop();
     setPlaying(false); setTime(0);
     setUpload(null); setInputBuffer(null); setPreviewStart(null);
@@ -104,21 +106,38 @@ export default function AudioCleanupApp() {
 
   const handleFile = async (file: File) => {
     reset();
+    const token = uploadRef.current;
     setPhase("uploading");
     // Decode locally (in parallel with the upload) to show the input waveform immediately.
     const localDecode = file.arrayBuffer()
       .then((ab) => new OfflineAudioContext(1, 1, 44100).decodeAudioData(ab))
-      .then(setInputBuffer)
-      .catch(() => setInputBuffer(null));
+      .then((buffer) => {
+        if (token === uploadRef.current) setInputBuffer(buffer);
+        return buffer;
+      })
+      .catch(() => null);
     try {
       const res = await api.upload(file);
+      if (token !== uploadRef.current) return;
       setUpload(res);
       setPhase("ready");
+      const decoded = await localDecode;
+      if (!decoded && token === uploadRef.current && res.format === "m4a") {
+        try {
+          const response = await fetch(withParams(res.upload_url, { bitDepth: 16 }));
+          if (!response.ok) throw new Error(`Input audio request failed (${response.status})`);
+          const bytes = await response.arrayBuffer();
+          const buffer = await new OfflineAudioContext(1, 1, 44100).decodeAudioData(bytes);
+          if (token === uploadRef.current) setInputBuffer(buffer);
+        } catch (e) {
+          if (token === uploadRef.current) setError(`Uploaded, but the input waveform could not be displayed: ${e instanceof Error ? e.message : "unknown error"}`);
+        }
+      }
     } catch (e) {
+      if (token !== uploadRef.current) return;
       setError(e instanceof Error ? e.message : "Upload failed");
       setPhase("idle");
     }
-    await localDecode;
   };
 
   const process = async (preview: boolean) => {
@@ -299,7 +318,7 @@ export default function AudioCleanupApp() {
               <div className="panel empty">
                 <h2>How it works</h2>
                 <ol className="small">
-                  <li>Upload a WAV, MP3 or FLAC file (AI-generated music or speech works best).</li>
+                  <li>Upload a WAV, MP3, FLAC or M4A file (AI-generated music or speech works best).</li>
                   <li>Pick a preset, or switch to <em>Targeted</em> for individual de-ring / de-ess / de-grain / de-hiss / high-taming controls.</li>
                   <li>Preview a 10-second clip, then process the full track.</li>
                   <li>A/B the original, cleaned and removed signals, then export at your chosen bit depth and sample rate.</li>

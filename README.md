@@ -46,7 +46,7 @@ Disk storage  storage/<job-id>/  (input, original, cleaned, difference WAV + job
 
 ## Signal processing pipeline
 
-1. **Decode & preprocess**: WAV (8/16/24/32-bit int, 32/64-bit float), MP3 (mpg123 WASM) and FLAC (WASM) are supported. Audio is resampled to 44.1 kHz. Multichannel is downmixed to stereo, then peak-normalized to 0.95, with the original level restored afterwards.
+1. **Decode & preprocess**: WAV (8/16/24/32-bit int, 32/64-bit float), MP3 (mpg123 WASM), FLAC (WASM), and M4A (AAC or ALAC) are supported. Audio is resampled to 44.1 kHz. Multichannel is downmixed to stereo, then peak-normalized to 0.95, with the original level restored afterwards. Protected or unsupported M4A tracks cannot be decoded. Exports remain WAV.
 2. **Mid/side**: The mid and side channels are processed independently. Side-channel sibilance decisions follow the mid channel, so the stereo image stays stable.
 3. **Whole-track analysis** for each channel:
    - Noise floor: minimum statistics (10th percentile with bias compensation), then a spectral valley-following floor.
